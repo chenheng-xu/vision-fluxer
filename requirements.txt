@@ -1,0 +1,26 @@
+# Classification, with the versions of the published runs.
+torch>=2.1
+torchvision>=0.16
+timm==0.4.12
+fvcore
+yacs
+PyYAML
+numpy<2
+Pillow
+tensorboard
+
+# Detection and segmentation, on top of the above.
+# mmengine==0.10.1
+# mmcv==2.1.0
+# mmdet==3.3.0
+# mmsegmentation==1.2.2
+# ftfy
+# matplotlib
+
+# Generation, in an environment of its own, because the code of DiT needs a later timm.
+# torch==2.3.0
+# timm==0.9.12
+# diffusers==0.30.3
+# numpy<2
+# Pillow
+# tensorflow for generation/metrics.py alone

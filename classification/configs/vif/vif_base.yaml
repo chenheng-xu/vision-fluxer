@@ -1,0 +1,14 @@
+MODEL:
+  TYPE: vif
+  NAME: base
+  DROP_PATH_RATE: 0.5
+  VIF:
+    EMBED_DIM: 96
+    DEPTHS: [3, 5, 16, 5]
+    FFN_RATIO: [8.0, 8.0, 4.0, 4.0]
+    EXPAND_RATIO: [2.0, 2.0, 2.0, 2.0]
+
+TRAIN:
+  EPOCHS: 300
+  WARMUP_EPOCHS: 20
+  MESA: 2.0

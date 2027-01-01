@@ -1,0 +1,4 @@
+# Checks of the shell scripts.
+shell=bash
+# The names of the checkpoints have no special characters, so ls is safe.
+disable=SC2012

@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.ipynb_checkpoints/
+.ruff_cache/
+
+# Data, weights and results
+/detection/data/
+/segmentation/data/
+outputs/
+work_dirs/
+/generation/runs/
+/generation/samples/
+*.pth
+*.pt
+*.npz
+*.log
+
+# Editors and systems
+.DS_Store
+.idea/
+.vscode/

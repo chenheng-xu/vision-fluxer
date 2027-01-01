@@ -1,0 +1,42 @@
+# Code style of the repository. The folders are run as they are and not installed as packages.
+#
+#     ruff format .
+#     ruff check .
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+# Files of OpenMMLab, DiT and ADM stay as they are, so that they can be compared with the originals.
+extend-exclude = [
+    "detection/configs/_base_", "detection/configs/convnext", "detection/configs/mask_rcnn",
+    "detection/configs/swin", "detection/tools",
+    "segmentation/configs/_base_", "segmentation/configs/convnext", "segmentation/configs/swin",
+    "segmentation/configs/upernet", "segmentation/configs/vit", "segmentation/tools",
+    "generation/third_party",
+]
+
+[tool.ruff.format]
+quote-style = "single"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "C4", "SIM", "RUF100", "D"]
+ignore = [
+    "B905",  # zip() without strict=
+    "C408",  # dict(a=1), used for keyword arguments and in the configs
+    "D102",  # methods whose name says it, such as forward()
+    "D105",  # magic methods
+    "D107",  # __init__(), documented by the class
+    "D203",  # the opposite of D211
+    "D213",  # the opposite of D212
+    "D401",  # imperative mood: many docstrings say what is returned
+    "D413",  # empty line after the last section
+]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "common", "config", "data", "dif", "model", "models", "sample", "third_party", "utils",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D101", "D102", "D103"]  # the names of the tests say what they check
+"*/__init__.py" = ["D104"]

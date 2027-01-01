@@ -1,0 +1,14 @@
+MODEL:
+  TYPE: vif
+  NAME: small
+  DROP_PATH_RATE: 0.3
+  VIF:
+    EMBED_DIM: 84
+    DEPTHS: [3, 5, 12, 5]
+    FFN_RATIO: [8.0, 8.0, 4.0, 4.0]
+    EXPAND_RATIO: [1.0, 1.0, 1.0, 1.0]
+
+TRAIN:
+  EPOCHS: 300
+  WARMUP_EPOCHS: 20
+  MESA: 1.5
