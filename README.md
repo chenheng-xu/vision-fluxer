@@ -1,204 +1,180 @@
-# Vision Fluxer (ViF)
+<div align="center">
 
-[中文](README_CN.md)
+<a href="https://chenheng-xu.github.io/vision-fluxer-project/"><img src="assets/banner.webp" width="100%" alt="Vision Fluxer: every image writes its own global filter. Photographs turn into the kernels that a trained ViF-T makes from them."></a>
 
-A vision backbone whose token mixer, the fluxer, is a dynamic global convolution: the kernel is as
-large as the feature map and is read from the input. It is computed with FFTs in O(N log N) for N
-tokens. The repository has the code for classification on ImageNet, detection on COCO, segmentation
-on ADE20K, and the diffusion model DiF for class-conditional generation on ImageNet.
+<h2>Learning Dynamic Global Kernels for<br>Visual Recognition and Generation</h2>
 
-| Folder | Content |
-|---|---|
-| `classification/` | the models, and their training and test on ImageNet |
-| `detection/` | Mask R-CNN and Cascade Mask R-CNN on COCO, with MMDetection |
-| `segmentation/` | UPerNet on ADE20K, with MMSegmentation |
-| `generation/` | DiF: DiT with the fluxer in place of self-attention |
-| `scripts/` | many detectors or segmentors in a row, their cost, tables and pictures |
-| `tests/` | unit tests |
+Chenheng Xu &nbsp;·&nbsp; Dan Wu &nbsp;·&nbsp; Ying Nian Wu &nbsp;·&nbsp; Yixin Zhu
 
-## Models
+<sub>Peking University &nbsp;·&nbsp; University of California, Los Angeles</sub>
 
-`classification/models/vif.py` holds the operator and the backbone.
+<p>
+<a href="https://chenheng-xu.github.io/vision-fluxer-project/"><img src="https://img.shields.io/badge/Project-Page-b18cff?style=for-the-badge&labelColor=0d1117" alt="Project page"></a>
+<a href="https://chenheng-xu.github.io/vision-fluxer-project/#video"><img src="https://img.shields.io/badge/Video-2:15-b18cff?style=for-the-badge&labelColor=0d1117" alt="Video, 2:15"></a>
+<img src="https://img.shields.io/badge/arXiv-soon-6e7681?style=for-the-badge&logo=arxiv&logoColor=white&labelColor=0d1117" alt="arXiv: soon">
+<a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-b18cff?style=for-the-badge&labelColor=0d1117" alt="MIT license"></a>
+</p>
 
-```text
-Fluxer, [B, H, W, C] -> [B, H, W, C], with D = expand_ratio * C channels inside
-  q, k, v = W_in x
-  q = LayerNorm(SiLU(conv(q)))    the signal
-  k = LayerNorm(SiLU(k))          the kernel
-  v = SiLU(conv(v))               the gate
-  y = W_out LayerNorm(iFFT(FFT(q) . (FFT(k) + s)) . v)
+**English** &nbsp;|&nbsp; [中文](README_CN.md)
+
+**Vision Fluxer (ViF) is a vision backbone without attention.**<br>
+Its convolution kernel is as large as the feature map, and every image makes its own.
+
+</div>
+
+<table>
+<tr>
+<td align="center" valign="top" width="33%"><h3>85.4 %</h3>ImageNet-1K top-1 accuracy of ViF-B with 17.9 G FLOPs</td>
+<td align="center" valign="top" width="33%"><h3>51.5 AP &nbsp;·&nbsp; 52.0 mIoU</h3>of ViF-B on COCO with Mask R-CNN and on ADE20K with UPerNet</td>
+<td align="center" valign="top" width="33%"><h3>54 ×</h3>faster mixing step than FlashAttention at 1024 × 1024 pixels</td>
+</tr>
+</table>
+
+<p align="center">
+<a href="#the-idea">Idea</a> &nbsp;•&nbsp;
+<a href="#the-layer">Layer</a> &nbsp;•&nbsp;
+<a href="#results">Results</a> &nbsp;•&nbsp;
+<a href="#quick-start">Quick start</a> &nbsp;•&nbsp;
+<a href="#documentation">Documentation</a> &nbsp;•&nbsp;
+<a href="#citation">Citation</a>
+</p>
+
+## The idea
+
+Attention sees the whole image and adapts to it, but its cost grows with the square of the number of tokens. A filter in
+the frequency domain sees the whole image at low cost, but stays the same for every image. Vision Fluxer makes a new
+global kernel for every image, in space, and lets the FFT apply it.
+
+<img src="assets/kernels.webp" width="100%" alt="Six photographs and the kernels that ViF-T makes from them. With the kernels of other images the accuracy drops by 12.3 points.">
+
+The kernels above come from a trained ViF-T, and each follows the content of its image. Given the kernels of other images,
+the same model loses 12.3 points of accuracy.
+
+## The layer
+
+<img src="assets/layer.webp" width="100%" alt="The fluxer splits a feature map into a signal, a kernel and a gate. The spectra of signal and kernel are multiplied, and the gate shapes the result.">
+
+The **fluxer** projects a feature map to a signal $u$, a kernel $c$ and a gate $z$, all as large as the map. It convolves the
+signal with the kernel in $O(N \log N)$ and multiplies the result by the gate:
+
+```math
+\begin{aligned}
+u, c, z &= W_{\mathrm{in}}\, x \\
+y &= W_{\mathrm{out}}\, \mathrm{LayerNorm}\Big(\mathcal F^{-1}\big(\mathcal F(\hat u) \odot \mathcal F(\hat c)\big) \odot \hat z\Big)
+\end{aligned}
 ```
 
-`conv` is a depthwise 3 x 3 convolution and `s` one learned constant per channel. The convolution is
-circular in both directions and runs per channel.
-
-A block applies the fluxer and then a gated FFN, both behind a LayerNorm and with a residual. A
-depthwise convolution in front of each of them encodes the positions. A model is a convolutional
-stem, four stages of blocks with a downsampling between them, and a linear head.
-
-| Model | Width of the stages | Blocks | `expand_ratio` | Drop path | MESA | Parameters |
-|---|---|---|---|---|---|---|
-| ViF-Tiny | 72, 144, 288, 576 | 2, 4, 8, 4 | 1 | 0.2 | 1.0 | 29.6 M |
-| ViF-Small | 84, 168, 336, 672 | 3, 5, 12, 5 | 1 | 0.3 | 1.5 | 51.8 M |
-| ViF-Base | 96, 192, 384, 768 | 3, 5, 16, 5 | 2 | 0.5 | 2.0 | 97.0 M |
-
-`generation/dif.py` holds DiF. The embeddings, the conditioning (adaLN-Zero) and the sizes are those
-of DiT. `--ffn gated` uses the gated FFN of ViF and `--ffn plain` the FFN of DiT.
-
-### Names of the parts
-
-| Name | What it is |
-|---|---|
-| `embedding` | image -> tokens |
-| `stages`, `blocks` | the four resolutions and their layers in order |
-| `mixer` | the fluxer of a block, with `proj_in`, `conv_q`, `conv_v`, `norm_q`, `norm_k`, `skip` (s), `norm`, `proj_out` |
-| `ffn` | the gated FFN, with `proj_in`, `conv`, `proj_out` |
-| `norm1`, `norm2` | the norms in front of the mixer and of the FFN |
-| `cpe1`, `cpe2` | the convolutions that encode the positions |
-| `out_norms` | the norms of the four feature maps for detection and segmentation |
-| `head` | the last linear map |
-
-Checkpoints with earlier names of the parts load as well.
-
-## Installation
-
-```bash
-pip install -r requirements.txt
-```
-
-The file says which packages a task needs on top of those for classification.
-
-## Classification
-
-`<ImageNet>` has the folders `train` and `val` with one folder per class.
-
-```bash
-cd classification
-torchrun --nproc_per_node=8 main.py --cfg configs/vif/vif_tiny.yaml --data-path <ImageNet>
-torchrun --nproc_per_node=8 main.py --cfg configs/vif/vif_tiny.yaml --data-path <ImageNet> \
-    --pretrained outputs/tiny/best_ckpt_ema.pth --eval
-```
-
-- AdamW with weight decay 0.05 for 300 epochs, 20 of them warmup, then cosine. The peak rate is 1e-3
-  for 1024 images per step (128 on each of 8 GPUs) and is scaled with that number.
-- After a quarter of the epochs the loss gets the MESA term, the cross-entropy with the predictions
-  of the moving average of the weights.
-- `outputs/<model>` gets the newest checkpoint and the best ones of the model and of its moving
-  average. The same command goes on with a run that was stopped. `--tag` keeps several runs of one
-  model apart.
-- `classification/config.py` lists all options. `--opts KEY VALUE ...` sets any of them.
-
-The backbone alone:
+The hats stand for the light steps on each branch: SiLU on all three, a depthwise 3 × 3 convolution on signal and gate, and
+a LayerNorm on signal and kernel.
 
 ```python
 import sys
 
+import torch
+
 sys.path.append('classification')
-from models.vif import ViFBackbone
+from models.vif import Fluxer, ViF
 
-backbone = ViFBackbone(
-    pretrained='classification/outputs/tiny/best_ckpt_ema.pth', key='model_ema', embed_dim=72
-)
-maps = backbone(images)  # [B, 3, H, W] -> four maps with strides 4, 8, 16 and 32
+mixer = Fluxer(dim=64)
+y = mixer(torch.randn(2, 56, 56, 64))  # [B, H, W, C] -> [B, H, W, C], for any H and W
+
+model = ViF()  # ViF-T
+logits = model(torch.randn(2, 3, 224, 224))  # [2, 1000]
 ```
 
-## Detection and segmentation
+## Results
 
-The configs read the data from `detection/data/coco` and `segmentation/data/ade/ADEChallengeData2016`
-in the layout of OpenMMLab, and the weights of the backbone from
-`classification/outputs/<model>/best_ckpt_ema.pth`.
+### Recognition
+
+| Backbone | Parameters | FLOPs | ImageNet-1K top-1 | COCO box AP | COCO mask AP | ADE20K mIoU |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|
+| ViF-T | 29.6&nbsp;M | 5.7&nbsp;G | **83.9** | 49.2 | 43.9 | 49.8 |
+| ViF-S | 51.8&nbsp;M | 10.0&nbsp;G | **84.8** | 50.3 | 44.6 | 51.4 |
+| ViF-B | 97.0&nbsp;M | 17.9&nbsp;G | **85.4** | 51.5 | 45.5 | 52.0 |
+
+<sub>COCO: Mask R-CNN with the 3× schedule. ADE20K: UPerNet with several test scales.</sub>
+
+<p align="center"><img src="assets/imagenet.png" width="74%" alt="ImageNet-1K accuracy against FLOPs. The three ViF models lie above all other backbones."></p>
+
+### Generation
+
+**Diffusion Fluxer (DiF)** is DiT with the fluxer in place of self-attention. It lowers the FID of class-conditional
+ImageNet at 256 × 256 at every size, after the same 400K training steps and with guidance 1.5:
+
+| FID, lower is better | S/2 | B/2 | L/2 |
+|:--|:-:|:-:|:-:|
+| DiT | 45.78 | 22.41 | 7.53 |
+| DiF, FFN of DiT | 36.10 | 16.30 | 6.46 |
+| DiF, gated FFN | **34.02** | **14.51** | **5.67** |
+
+<img src="assets/samples.webp" width="100%" alt="A wall of 45 images generated by DiF-L/2.">
+
+<p align="center"><sub>Selected samples of DiF-L/2, one class each.</sub></p>
+
+## Quick start
 
 ```bash
-cd detection
-bash tools/dist_train.sh configs/vif/mask_rcnn_vif_tiny_1x.py 8
-bash tools/dist_test.sh configs/vif/mask_rcnn_vif_tiny_1x.py <checkpoint> 8
-
-cd ../segmentation
-bash tools/dist_train.sh configs/vif/upernet_vif_tiny.py 8
-bash tools/dist_test.sh configs/vif/upernet_vif_tiny.py <checkpoint> 8          # one scale
-bash tools/dist_test.sh configs/vif/upernet_vif_tiny.py <checkpoint> 8 --tta    # many scales
+git clone https://github.com/chenheng-xu/vision-fluxer.git && cd vision-fluxer
+pip install -r requirements.txt
 ```
 
-| Config | Task |
-|---|---|
-| `mask_rcnn_vif_<size>_<1x\|3x>.py` | Mask R-CNN, 12 or 36 epochs |
-| `cascade_mask_rcnn_vif_<size>_<1x\|3x>.py` | Cascade Mask R-CNN, 12 or 36 epochs |
-| `upernet_vif_<size>.py` | UPerNet, 300k iterations |
-
-All configs use 16 images per step, two on each of 8 GPUs. Scripts for many runs:
+**Classification** on ImageNet-1K. The same command resumes a run that was stopped:
 
 ```bash
-scripts/downstream.sh detection                      # train and test all, then print the table
-python scripts/collect.py detection/work_dirs        # the table alone
-python scripts/complexity.py detection/configs/vif/mask_rcnn_vif_tiny_1x.py
-python scripts/visualize.py detection/configs/vif/mask_rcnn_vif_tiny_1x.py <checkpoint> --images 139
+cd classification
+torchrun --nproc_per_node=8 main.py --cfg configs/vif/vif_tiny.yaml --data-path <ImageNet>
 ```
 
-The FLOPs count convolutions, linear layers and norms. They leave out the FFTs and the products of
-two tensors, for which the counters have no rule.
+**Detection and segmentation**, on top of MMDetection and MMSegmentation:
 
-## Generation
+```bash
+cd detection && bash tools/dist_train.sh configs/vif/mask_rcnn_vif_tiny_1x.py 8
+cd ../segmentation && bash tools/dist_train.sh configs/vif/upernet_vif_tiny.py 8
+```
 
-The autoencoders are `stabilityai/sd-vae-ft-mse` (training) and `stabilityai/sd-vae-ft-ema`
-(sampling), as local folders.
+**Generation**, in an environment of its own:
 
 ```bash
 cd generation
 torchrun --nproc_per_node=4 train.py --model DiF-S/2 --data-path <ImageNet>/train \
     --vae <sd-vae-ft-mse> --output runs/dif_s2
-torchrun --nproc_per_node=4 sample.py --model DiF-S/2 --checkpoint runs/dif_s2/0400000.pt \
-    --vae <sd-vae-ft-ema> --output samples/dif_s2 --guidance 1.5
-python metrics.py <VIRTUAL_imagenet256_labeled.npz> samples/dif_s2/samples.npz \
-    --inception <classify_image_graph_def.pb>
 ```
 
-- 400k steps with 256 images each, AdamW with rate 1e-4 and without weight decay, moving average
-  0.9999, FP32. The images are encoded during the training.
-- Training goes on from `latest.pt` with the same batches and the same noise as without the stop, if
-  the number of GPUs is the same.
-- 50,000 samples with 250 steps and the averaged weights. `--guidance 1`, the default, samples
-  without guidance.
-- FID, sFID, Inception score, precision and recall come from the code of ADM, which needs TensorFlow.
-  Its page has the [reference and the Inception graph](https://github.com/openai/guided-diffusion/tree/main/evaluations).
+Testing, sampling, data folders and package versions are in the [training guide](docs/training.md).
 
-## Tests
+## Documentation
 
-```bash
-python -m unittest discover tests       # CPU, about a minute
+- [**Models**](docs/models.md): the operator, the three sizes, DiF, the names of the parts
+- [**Training**](docs/training.md): classification, detection, segmentation and generation, from the data to the scores
+- [**Development**](docs/development.md): tests, code style, code of others and its licenses
+
+```text
+classification/  the models, and ImageNet-1K
+detection/       Mask R-CNN and Cascade Mask R-CNN on COCO
+segmentation/    UPerNet on ADE20K
+generation/      DiF on ImageNet 256 × 256
+scripts/         many runs in a row, cost, tables and pictures
+tests/           python -m unittest discover tests
 ```
 
-The tests of the configs are skipped without MMDetection and MMSegmentation.
+## Citation
 
-## Code style
-
-`pyproject.toml` holds the rules, for ruff 0.15.20:
-
-```bash
-ruff format .
-ruff check .
-shellcheck scripts/*.sh
+```bibtex
+@misc{xu2027learning,
+  title  = {Learning Dynamic Global Kernels for Visual Recognition and Generation},
+  author = {Xu, Chenheng and Wu, Dan and Wu, Ying Nian and Zhu, Yixin},
+  year   = {2027},
+  note   = {Preprint}
+}
 ```
 
-- Lines have at most 100 characters and strings single quotes. Imports are sorted.
-- Every module, class and function has a docstring that starts with one sentence on a line of its
-  own; in tests the names say what they check. Shapes are written as `[B, H, W, C] -> [B, H, W, C]`.
-- Comments above the code are sentences. Comments at the end of a line are short notes in lower
-  case.
-- Code and comments say what is done and why. Dates, results and decisions belong in the commit
-  message.
-- Scripts begin with what they do and how to call them.
+## License and acknowledgments
 
-## Code of others and licenses
+The repository has the [MIT license](LICENSE). DiF builds on the code of
+[DiT](https://github.com/facebookresearch/DiT), whose license (CC BY-NC 4.0) allows no commercial use. Other parts come from
+[Swin Transformer](https://github.com/microsoft/Swin-Transformer), [MLLA](https://github.com/LeapLabTHU/MLLA),
+[MMDetection](https://github.com/open-mmlab/mmdetection), [MMSegmentation](https://github.com/open-mmlab/mmsegmentation) and
+[ADM](https://github.com/openai/guided-diffusion); the [list of files](docs/development.md#code-of-others-and-licenses) names
+the license of each.
 
-The repository has the MIT license. These parts come from other projects:
-
-| Files | Source | License |
-|---|---|---|
-| `classification/main.py`, `config.py`, `data/`, `utils/` | adapted from [Swin Transformer](https://github.com/microsoft/Swin-Transformer) | MIT |
-| `classification/models/layers.py` | adapted from [MLLA](https://github.com/LeapLabTHU/MLLA) | MIT |
-| `detection/tools/`, `detection/configs/` except `vif/` | [MMDetection](https://github.com/open-mmlab/mmdetection) | Apache 2.0 |
-| `segmentation/tools/`, `segmentation/configs/` except `vif/` | [MMSegmentation](https://github.com/open-mmlab/mmsegmentation) | Apache 2.0 |
-| `generation/third_party/dit/` | [DiT](https://github.com/facebookresearch/DiT) | CC BY-NC 4.0 |
-| `generation/third_party/adm/` | [ADM](https://github.com/openai/guided-diffusion) | MIT |
-
-DiF builds on the code of DiT, whose license allows no commercial use.
+See also [**Time Fluxer**](https://github.com/chenheng-xu/time-fluxer), the same idea for high-dimensional time series.

@@ -1,182 +1,169 @@
-# Vision Fluxer（ViF）
+<div align="center">
 
-[English](README.md)
+<a href="https://chenheng-xu.github.io/vision-fluxer-project/"><img src="assets/banner.webp" width="100%" alt="Vision Fluxer：每张图像生成自己的全局卷积核。照片逐张变成训练好的 ViF-T 由它算出的卷积核。"></a>
 
-ViF 是一个视觉骨干网络。它的 token mixer（fluxer）是动态全局卷积：卷积核与特征图一样大，并且由输入算出。卷积用 FFT 计算，N 个 token 的复杂度是 O(N log N)。仓库包含 ImageNet 分类、COCO 检测、ADE20K 分割的代码，以及用于 ImageNet 类别条件生成的扩散模型 DiF。
+<h2>Learning Dynamic Global Kernels for<br>Visual Recognition and Generation</h2>
 
-| 文件夹 | 内容 |
-|---|---|
-| `classification/` | 模型，以及在 ImageNet 上的训练和测试 |
-| `detection/` | COCO 上的 Mask R-CNN 和 Cascade Mask R-CNN，基于 MMDetection |
-| `segmentation/` | ADE20K 上的 UPerNet，基于 MMSegmentation |
-| `generation/` | DiF：把 DiT 的自注意力换成 fluxer |
-| `scripts/` | 批量训练和测试检测、分割模型，统计计算量、汇总表格和画图 |
-| `tests/` | 单元测试 |
+Chenheng Xu &nbsp;·&nbsp; Dan Wu &nbsp;·&nbsp; Ying Nian Wu &nbsp;·&nbsp; Yixin Zhu
 
-## 模型
+<sub>Peking University &nbsp;·&nbsp; University of California, Los Angeles</sub>
 
-算子和骨干网络在 `classification/models/vif.py`。
+<p>
+<a href="https://chenheng-xu.github.io/vision-fluxer-project/"><img src="https://img.shields.io/badge/Project-Page-b18cff?style=for-the-badge&labelColor=0d1117" alt="项目主页"></a>
+<a href="https://chenheng-xu.github.io/vision-fluxer-project/#video"><img src="https://img.shields.io/badge/Video-2:15-b18cff?style=for-the-badge&labelColor=0d1117" alt="视频，2 分 15 秒"></a>
+<img src="https://img.shields.io/badge/arXiv-soon-6e7681?style=for-the-badge&logo=arxiv&logoColor=white&labelColor=0d1117" alt="arXiv：即将上线">
+<a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-b18cff?style=for-the-badge&labelColor=0d1117" alt="MIT 许可证"></a>
+</p>
 
-```text
-Fluxer，[B, H, W, C] -> [B, H, W, C]，内部通道数 D = expand_ratio * C
-  q, k, v = W_in x
-  q = LayerNorm(SiLU(conv(q)))    信号
-  k = LayerNorm(SiLU(k))          卷积核
-  v = SiLU(conv(v))               门控
-  y = W_out LayerNorm(iFFT(FFT(q) . (FFT(k) + s)) . v)
+[English](README.md) &nbsp;|&nbsp; **中文**
+
+**Vision Fluxer（ViF）是不用注意力的视觉骨干网络。**<br>
+它的卷积核和特征图一样大，由每张图像自己生成。
+
+</div>
+
+<table>
+<tr>
+<td align="center" valign="top" width="33%"><h3>85.4 %</h3>ViF-B 在 ImageNet-1K 上的 top-1 准确率，计算量 17.9 G FLOPs</td>
+<td align="center" valign="top" width="33%"><h3>51.5 AP &nbsp;·&nbsp; 52.0 mIoU</h3>ViF-B 在 COCO（Mask R-CNN）和 ADE20K（UPerNet）上的结果</td>
+<td align="center" valign="top" width="33%"><h3>54 ×</h3>1024 × 1024 分辨率下，混合一步比 FlashAttention 快的倍数</td>
+</tr>
+</table>
+
+<p align="center">
+<a href="#思路">思路</a> &nbsp;•&nbsp;
+<a href="#fluxer-层">Fluxer 层</a> &nbsp;•&nbsp;
+<a href="#结果">结果</a> &nbsp;•&nbsp;
+<a href="#快速开始">快速开始</a> &nbsp;•&nbsp;
+<a href="#文档">文档</a> &nbsp;•&nbsp;
+<a href="#引用">引用</a>
+</p>
+
+## 思路
+
+注意力能看到整张图，也能随图像变化，但计算量随 token 数的平方增长。频域滤波能以很低的代价看到整张图，但对所有图像都用同一个滤波器。Vision Fluxer 在空间域为每张图像生成新的全局卷积核，再用 FFT 完成卷积。
+
+<img src="assets/kernels.webp" width="100%" alt="六张照片和 ViF-T 为它们生成的卷积核。换成其他图像的卷积核后，准确率下降 12.3 个百分点。">
+
+上面的卷积核来自训练好的 ViF-T，每一个都跟随自己图像的内容。把卷积核换成其他图像的，同一个模型的准确率会下降 12.3 个百分点。
+
+## Fluxer 层
+
+<img src="assets/layer.webp" width="100%" alt="fluxer 把特征图分成信号、卷积核和门控三路。信号和卷积核的频谱相乘，再由门控调制结果。">
+
+**Fluxer** 把特征图投影成信号 $u$、卷积核 $c$ 和门控 $z$，三者都和特征图一样大。它以 $O(N \log N)$ 的复杂度用卷积核对信号做卷积，再乘上门控：
+
+```math
+\begin{aligned}
+u, c, z &= W_{\mathrm{in}}\, x \\
+y &= W_{\mathrm{out}}\, \mathrm{LayerNorm}\Big(\mathcal F^{-1}\big(\mathcal F(\hat u) \odot \mathcal F(\hat c)\big) \odot \hat z\Big)
+\end{aligned}
 ```
 
-`conv` 是 3 x 3 深度卷积，`s` 是每个通道一个的可学习常数。卷积在两个方向上都是循环的，逐通道进行。
-
-每个 block 依次是 fluxer 和门控 FFN，两者前面都有 LayerNorm，并带残差；每一个之前还有一个深度卷积编码位置。整个模型由卷积 stem、四个 stage（之间下采样）和一个线性分类头组成。
-
-| 模型 | 各 stage 宽度 | block 数 | `expand_ratio` | Drop path | MESA | 参数量 |
-|---|---|---|---|---|---|---|
-| ViF-Tiny | 72, 144, 288, 576 | 2, 4, 8, 4 | 1 | 0.2 | 1.0 | 29.6 M |
-| ViF-Small | 84, 168, 336, 672 | 3, 5, 12, 5 | 1 | 0.3 | 1.5 | 51.8 M |
-| ViF-Base | 96, 192, 384, 768 | 3, 5, 16, 5 | 2 | 0.5 | 2.0 | 97.0 M |
-
-DiF 在 `generation/dif.py`。嵌入、条件注入（adaLN-Zero）和尺寸与 DiT 相同。`--ffn gated` 用 ViF 的门控 FFN，`--ffn plain` 用 DiT 的 FFN。
-
-### 各部分的名称
-
-| 名称 | 含义 |
-|---|---|
-| `embedding` | 图像 -> token |
-| `stages`、`blocks` | 四个分辨率，以及其中依次排列的层 |
-| `mixer` | block 里的 fluxer，包含 `proj_in`、`conv_q`、`conv_v`、`norm_q`、`norm_k`、`skip`（即 s）、`norm`、`proj_out` |
-| `ffn` | 门控 FFN，包含 `proj_in`、`conv`、`proj_out` |
-| `norm1`、`norm2` | mixer 和 FFN 前面的归一化 |
-| `cpe1`、`cpe2` | 编码位置的卷积 |
-| `out_norms` | 检测和分割所用四张特征图的归一化 |
-| `head` | 最后的线性层 |
-
-用旧名称保存的权重也可以直接载入。
-
-## 安装
-
-```bash
-pip install -r requirements.txt
-```
-
-除分类所需的包以外，其他任务还需要哪些包，文件里有说明。
-
-## 分类
-
-`<ImageNet>` 下有 `train` 和 `val` 两个文件夹，其中每个类别一个文件夹。
-
-```bash
-cd classification
-torchrun --nproc_per_node=8 main.py --cfg configs/vif/vif_tiny.yaml --data-path <ImageNet>
-torchrun --nproc_per_node=8 main.py --cfg configs/vif/vif_tiny.yaml --data-path <ImageNet> \
-    --pretrained outputs/tiny/best_ckpt_ema.pth --eval
-```
-
-- AdamW，权重衰减 0.05，共 300 个 epoch，前 20 个预热，之后按余弦下降。每步 1024 张图（8 张卡，每张 128）时峰值学习率为 1e-3，并随每步图像数等比例缩放。
-- 训练过了四分之一之后，损失加上 MESA 项，即与权重滑动平均模型的预测之间的交叉熵。
-- `outputs/<模型>` 保存最新的权重，以及模型和滑动平均各自最好的权重。训练中断后，用同一条命令接着跑。`--tag` 用来区分同一个模型的多次训练。
-- 全部选项见 `classification/config.py`，用 `--opts KEY VALUE ...` 可以设置任意一项。
-
-单独使用骨干网络：
+带帽的符号表示各分支上的轻量处理：三路都有 SiLU，信号和门控还有 3 × 3 深度卷积，信号和卷积核还有 LayerNorm。
 
 ```python
 import sys
 
+import torch
+
 sys.path.append('classification')
-from models.vif import ViFBackbone
+from models.vif import Fluxer, ViF
 
-backbone = ViFBackbone(
-    pretrained='classification/outputs/tiny/best_ckpt_ema.pth', key='model_ema', embed_dim=72
-)
-maps = backbone(images)  # [B, 3, H, W] -> 步长为 4、8、16、32 的四张特征图
+mixer = Fluxer(dim=64)
+y = mixer(torch.randn(2, 56, 56, 64))  # [B, H, W, C] -> [B, H, W, C]，H 和 W 任意
+
+model = ViF()  # ViF-T
+logits = model(torch.randn(2, 3, 224, 224))  # [2, 1000]
 ```
 
-## 检测和分割
+## 结果
 
-配置从 `detection/data/coco` 和 `segmentation/data/ade/ADEChallengeData2016` 读取数据（目录结构与 OpenMMLab 相同），从 `classification/outputs/<模型>/best_ckpt_ema.pth` 读取骨干网络的权重。
+### 识别
+
+| 骨干网络 | 参数量 | FLOPs | ImageNet-1K top-1 | COCO box AP | COCO mask AP | ADE20K mIoU |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|
+| ViF-T | 29.6&nbsp;M | 5.7&nbsp;G | **83.9** | 49.2 | 43.9 | 49.8 |
+| ViF-S | 51.8&nbsp;M | 10.0&nbsp;G | **84.8** | 50.3 | 44.6 | 51.4 |
+| ViF-B | 97.0&nbsp;M | 17.9&nbsp;G | **85.4** | 51.5 | 45.5 | 52.0 |
+
+<sub>COCO：Mask R-CNN，3× 训练周期。ADE20K：UPerNet，多尺度测试。</sub>
+
+<p align="center"><img src="assets/imagenet.png" width="74%" alt="ImageNet-1K 准确率与 FLOPs 的关系。三个 ViF 模型都高于其他骨干网络。"></p>
+
+### 生成
+
+**Diffusion Fluxer（DiF）** 把 DiT 的自注意力换成 fluxer。同样训练 40 万步、引导系数 1.5 时，它在 ImageNet 256 × 256 类别条件生成上，每个尺寸的 FID 都更低：
+
+| FID，越低越好 | S/2 | B/2 | L/2 |
+|:--|:-:|:-:|:-:|
+| DiT | 45.78 | 22.41 | 7.53 |
+| DiF，DiT 的 FFN | 36.10 | 16.30 | 6.46 |
+| DiF，门控 FFN | **34.02** | **14.51** | **5.67** |
+
+<img src="assets/samples.webp" width="100%" alt="DiF-L/2 生成的 45 张图像。">
+
+<p align="center"><sub>DiF-L/2 的生成样本，经过挑选，每类一张。</sub></p>
+
+## 快速开始
 
 ```bash
-cd detection
-bash tools/dist_train.sh configs/vif/mask_rcnn_vif_tiny_1x.py 8
-bash tools/dist_test.sh configs/vif/mask_rcnn_vif_tiny_1x.py <checkpoint> 8
-
-cd ../segmentation
-bash tools/dist_train.sh configs/vif/upernet_vif_tiny.py 8
-bash tools/dist_test.sh configs/vif/upernet_vif_tiny.py <checkpoint> 8          # 单尺度
-bash tools/dist_test.sh configs/vif/upernet_vif_tiny.py <checkpoint> 8 --tta    # 多尺度
+git clone https://github.com/chenheng-xu/vision-fluxer.git && cd vision-fluxer
+pip install -r requirements.txt
 ```
 
-| 配置 | 任务 |
-|---|---|
-| `mask_rcnn_vif_<size>_<1x\|3x>.py` | Mask R-CNN，12 或 36 个 epoch |
-| `cascade_mask_rcnn_vif_<size>_<1x\|3x>.py` | Cascade Mask R-CNN，12 或 36 个 epoch |
-| `upernet_vif_<size>.py` | UPerNet，30 万次迭代 |
-
-所有配置每步 16 张图，即 8 张卡、每张 2 张图。批量运行的脚本：
+**分类**（ImageNet-1K）。训练中断后，用同一条命令接着跑：
 
 ```bash
-scripts/downstream.sh detection                      # 训练并测试全部配置，最后打印表格
-python scripts/collect.py detection/work_dirs        # 只打印表格
-python scripts/complexity.py detection/configs/vif/mask_rcnn_vif_tiny_1x.py
-python scripts/visualize.py detection/configs/vif/mask_rcnn_vif_tiny_1x.py <checkpoint> --images 139
+cd classification
+torchrun --nproc_per_node=8 main.py --cfg configs/vif/vif_tiny.yaml --data-path <ImageNet>
 ```
 
-FLOPs 统计了卷积、线性层和归一化，不含 FFT 和两个张量的逐元素乘积，因为统计工具没有这两类运算的规则。
+**检测和分割**，基于 MMDetection 和 MMSegmentation：
 
-## 生成
+```bash
+cd detection && bash tools/dist_train.sh configs/vif/mask_rcnn_vif_tiny_1x.py 8
+cd ../segmentation && bash tools/dist_train.sh configs/vif/upernet_vif_tiny.py 8
+```
 
-自编码器用 `stabilityai/sd-vae-ft-mse`（训练）和 `stabilityai/sd-vae-ft-ema`（采样），都从本地文件夹读取。
+**生成**，需要单独的环境：
 
 ```bash
 cd generation
 torchrun --nproc_per_node=4 train.py --model DiF-S/2 --data-path <ImageNet>/train \
     --vae <sd-vae-ft-mse> --output runs/dif_s2
-torchrun --nproc_per_node=4 sample.py --model DiF-S/2 --checkpoint runs/dif_s2/0400000.pt \
-    --vae <sd-vae-ft-ema> --output samples/dif_s2 --guidance 1.5
-python metrics.py <VIRTUAL_imagenet256_labeled.npz> samples/dif_s2/samples.npz \
-    --inception <classify_image_graph_def.pb>
 ```
 
-- 共 40 万步，每步 256 张图；AdamW，学习率 1e-4，无权重衰减；滑动平均系数 0.9999；FP32。图像在训练过程中实时编码。
-- 训练从 `latest.pt` 接着跑。GPU 数量不变时，续训的批次和噪声与不中断时相同。
-- 用滑动平均权重采样 50,000 张图，250 步。`--guidance` 默认为 1，即不用引导。
-- FID、sFID、Inception score、precision 和 recall 由 ADM 的代码计算，需要 TensorFlow。[参考数据和 Inception 模型](https://github.com/openai/guided-diffusion/tree/main/evaluations)在 ADM 的页面上。
+测试、采样、数据目录和各任务的包版本见[训练文档](docs/training_CN.md)。
 
-## 测试
+## 文档
 
-```bash
-python -m unittest discover tests       # CPU，约一分钟
+- [**模型**](docs/models_CN.md)：算子、三个尺寸、DiF、各部分的名称
+- [**训练**](docs/training_CN.md)：分类、检测、分割和生成的训练、测试与采样
+- [**开发**](docs/development_CN.md)：测试、代码规范、第三方代码和许可证
+
+```text
+classification/  模型，以及 ImageNet-1K 分类
+detection/       COCO 上的 Mask R-CNN 和 Cascade Mask R-CNN
+segmentation/    ADE20K 上的 UPerNet
+generation/      ImageNet 256 × 256 上的 DiF
+scripts/         批量训练、计算量、表格和图片
+tests/           python -m unittest discover tests
 ```
 
-没有安装 MMDetection 和 MMSegmentation 时，会跳过配置的测试。
+## 引用
 
-## 代码规范
-
-规则写在 `pyproject.toml`，对应 ruff 0.15.20：
-
-```bash
-ruff format .
-ruff check .
-shellcheck scripts/*.sh
+```bibtex
+@misc{xu2027learning,
+  title  = {Learning Dynamic Global Kernels for Visual Recognition and Generation},
+  author = {Xu, Chenheng and Wu, Dan and Wu, Ying Nian and Zhu, Yixin},
+  year   = {2027},
+  note   = {Preprint}
+}
 ```
 
-- 每行最多 100 个字符，字符串用单引号，import 按顺序排列。
-- 每个模块、类和函数都有 docstring，第一句单独成行；测试的名称直接说明检查什么。形状写成 `[B, H, W, C] -> [B, H, W, C]`。
-- 代码上方的注释写成完整句子，行尾注释是小写短语。
-- 代码和注释只说明做什么、为什么。日期、结果和决定写在 commit 信息里。
-- 脚本开头说明用途和调用方法。
+## 许可证和致谢
 
-## 第三方代码和许可证
+仓库使用 [MIT 许可证](LICENSE)。DiF 建立在 [DiT](https://github.com/facebookresearch/DiT) 的代码之上，其许可证（CC BY-NC 4.0）不允许商业用途。其他部分来自 [Swin Transformer](https://github.com/microsoft/Swin-Transformer)、[MLLA](https://github.com/LeapLabTHU/MLLA)、[MMDetection](https://github.com/open-mmlab/mmdetection)、[MMSegmentation](https://github.com/open-mmlab/mmsegmentation) 和 [ADM](https://github.com/openai/guided-diffusion)，各文件的许可证见[清单](docs/development_CN.md#第三方代码和许可证)。
 
-仓库使用 MIT 许可证。下列部分来自其他项目：
-
-| 文件 | 来源 | 许可证 |
-|---|---|---|
-| `classification/main.py`、`config.py`、`data/`、`utils/` | 改自 [Swin Transformer](https://github.com/microsoft/Swin-Transformer) | MIT |
-| `classification/models/layers.py` | 改自 [MLLA](https://github.com/LeapLabTHU/MLLA) | MIT |
-| `detection/tools/`、`detection/configs/`（`vif/` 除外） | [MMDetection](https://github.com/open-mmlab/mmdetection) | Apache 2.0 |
-| `segmentation/tools/`、`segmentation/configs/`（`vif/` 除外） | [MMSegmentation](https://github.com/open-mmlab/mmsegmentation) | Apache 2.0 |
-| `generation/third_party/dit/` | [DiT](https://github.com/facebookresearch/DiT) | CC BY-NC 4.0 |
-| `generation/third_party/adm/` | [ADM](https://github.com/openai/guided-diffusion) | MIT |
-
-DiF 建立在 DiT 的代码之上，该许可证不允许商业用途。
+另见 [**Time Fluxer**](https://github.com/chenheng-xu/time-fluxer)：同一思路用于高维时间序列预测。
